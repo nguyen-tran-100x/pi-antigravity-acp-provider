@@ -142,6 +142,7 @@ A turn that fails with a provider error also carries one entry in the assistant 
 - **Rate limits & quota errors:** Account quota exhaustion and persistent HTTP 429 `RESOURCE_EXHAUSTED` retry loops (beyond 2 retries or 15s of announced retry delay) fail with a `quota` error starting with `Antigravity quota exceeded` so Pi does not auto-retry them.
 - **Slash commands in prompts:** Leading slashes (and `/plan`, `/usage`, `/logout`) are prefixed with an invisible `U+200B` so the ACP server passes them to the model as text rather than intercepting them.
 - **System instructions:** Kept outside truncated history (256 KiB UTF-8 limit); mid-turn instruction changes complete the active prompt and force a fresh session on the next turn.
+- **Steering:** A steer queued during a Pi-handled tool call is sent as the next request, with the tool result kept in history. Tools that run entirely inside Antigravity don't create a Pi tool boundary, so queued messages during those calls wait until the ACP turn returns. To use Pi tool boundaries instead, set `enabledTools` to `[]` and restart Pi. The task must have an equivalent Pi tool exposed through MCP.
 
 ## Security boundary
 

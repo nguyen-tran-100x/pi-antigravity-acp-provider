@@ -64,6 +64,20 @@ describe("bounded context reconstruction", () => {
 		expect(buildPromptParts(context, true).prompt.at(-1)).toEqual({ type: "text", text: request });
 	});
 
+	it("preserves late parallel result identities before a steer in a warm session", () => {
+		const context = toolContext("first");
+		context.messages.push(result("x".repeat(40_000) + "SECOND_TAIL", "call-2"), {
+			role: "user", content: "STEER", timestamp: 4,
+		});
+		const { prompt } = buildPromptParts(context, false, 2);
+		const history = resourceText(prompt[0]);
+		expect(history.length).toBeLessThanOrEqual(LIMIT);
+		expect(history).toContain("## Tool result (read id=call-1)");
+		expect(history).toContain("## Tool result (read id=call-2)");
+		expect(history).toContain("SECOND_TAIL");
+		expect(prompt.at(-1)).toEqual({ type: "text", text: "STEER" });
+	});
+
 	it("keeps a small tool result whole even when call arguments are huge", () => {
 		const context = toolContext("RESULT_OK");
 		context.messages[1] = assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: { text: "x".repeat(40_000) + "ARGS_TAIL" } }]);

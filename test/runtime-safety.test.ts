@@ -531,6 +531,49 @@ describe("instruction updates during continuations", () => {
 	});
 });
 
+describe("steering during Pi tool continuations", () => {
+	it.each([
+		["use bridge", "after"],
+		["use bridge", "before"],
+		["permission", "after"],
+		["native question", "after"],
+	] as const)("sends the steer immediately when it arrives with a %s result (%s)", async (request, order) => {
+		const { runtime, connections, entries } = setup(undefined, "default");
+		const options = { sessionId: "steered", apiKey: "test-key" };
+		const messages = [user(request)];
+		const first = await drain(runtime.stream(model, { tools, messages }, options));
+		expect(first.stopReason).toBe("toolUse");
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("missing Pi tool");
+		const resultText = request === "native question" ? '{"action":"accept","content":{"q1":"2"}}'
+			: (request === "use bridge" ? "x".repeat(40_000) : "") + "Pi result";
+		const result: Context["messages"][number] = {
+			role: "toolResult", toolCallId: call.id, toolName: call.name,
+			content: [{ type: "text", text: resultText }],
+			...(request === "permission" ? {
+				details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "allow-once", cancelled: false },
+			} : {}),
+			isError: false, timestamp: 2,
+		};
+		const steer = user("Please stop and summarize instead.", 3);
+		const continued = [...messages, first, ...(order === "after" ? [result, steer] : [steer, result])];
+		const response = await drain(runtime.stream(model, { tools, messages: continued }, options));
+
+		expect(response.stopReason).toBe("stop");
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
+			{ type: "text", text: "Please stop and summarize instead." },
+			expect.objectContaining({ type: "resource", resource: expect.objectContaining({
+				text: expect.stringContaining(`[tool call ${call.name} id=${call.id}]`),
+			}) }),
+		]));
+		expect(JSON.stringify(prompts[1]?.prompt)).toContain(request === "native question" ? "q1" : "Pi result");
+		expect(connections).toHaveLength(2);
+		expect(connections[0]?.process.alive).toBe(false);
+	});
+});
+
 describe("abort cleanup", () => {
 	it.each(["use bridge", "permission"])("answers parked requests on abort and keeps a healthy process: %s", async (text) => {
 		const { runtime } = setup();
@@ -666,7 +709,7 @@ describe("abort cleanup", () => {
 		expect(binding.connection.cancel).not.toHaveBeenCalled(); expect(binding.connection.close).not.toHaveBeenCalled();
 	});
 
-	it("clears parked Pi tools when the ACP turn ends early and completes the next toolResult turn without hanging", async () => {
+	it.each([false, true])("replays late tool results when the ACP turn ends early (steered=%s)", async (steered) => {
 		const { runtime, entries } = setup("early-tool-turn-end");
 		const first = await drain(runtime.stream(model, { tools, messages: [user("bridge")] }, { sessionId: "early-end", apiKey: "test-key" }));
 		expect(first.stopReason).toBe("toolUse");
@@ -684,6 +727,7 @@ describe("abort cleanup", () => {
 					user("bridge"),
 					first,
 					{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "late tool result" }], isError: false, timestamp: 2 },
+					...(steered ? [user("Summarize instead.", 3)] : []),
 				],
 			}, { sessionId: "early-end", apiKey: "test-key" })),
 			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("stream hung after early ACP turn end")), 2000)),
@@ -692,6 +736,7 @@ describe("abort cleanup", () => {
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");
 		expect(prompts).toHaveLength(2);
 		expect(JSON.stringify(prompts[1]?.prompt)).toContain("late tool result");
+		if (steered) expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([{ type: "text", text: "Summarize instead." }]));
 	});
 
 	it("fails the Pi stream instead of hanging if runQueued resolves without finishing the writer", async () => {

@@ -68,6 +68,7 @@ export function buildPromptParts(
 	context: Context,
 	fresh: boolean,
 	unseenStart?: number,
+	replayFrom?: number,
 ): PromptParts {
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
@@ -84,7 +85,11 @@ export function buildPromptParts(
 	const historyEnd = hasTrailingResults ? context.messages.length : latestIndex;
 	// Keep every call/result identity belonging to the active request, including
 	// parallel calls and multi-step tool loops, not only the last result's tail.
-	const pinStart = hasTrailingResults ? latestIndex + 1 : historyEnd;
+	let pinStart = hasTrailingResults ? latestIndex + 1 : historyEnd;
+	// Pi may put a steer immediately after a batch of results, even when the
+	// previous ACP prompt already ended before those results came back.
+	while (pinStart > 0 && context.messages[pinStart - 1]?.role === "toolResult") pinStart--;
+	pinStart = Math.min(pinStart, replayFrom ?? historyEnd);
 	const prompt: ContentBlock[] = [];
 	if (fresh) {
 		const sections: string[] = [];

@@ -625,7 +625,15 @@ export class AntigravityRuntime {
 				if (binding.permission) cancelPermission(binding);
 				if (binding.pendingTools.size > 0) cancelPiTools(binding, "Antigravity turn ended before Pi returned the tool result");
 			}
-			if (binding.permission || binding.pendingTools.size > 0) {
+			let replayFrom: number | undefined;
+			const parked = binding.permission || binding.pendingTools.size > 0;
+			if (parked && context.messages.slice(binding.pendingContextCount).some((message) => message.role === "user")) {
+				// Returning a tool result would let the old prompt run on without the
+				// steer. Reconstruct with the result in history and the steer as input.
+				replayFrom = binding.pendingContextCount;
+				await this.invalidateBinding(binding);
+				this.assertSessionEpoch(key, epoch, sessionEpoch);
+			} else if (parked) {
 				const permission = binding.permission;
 				const permissionResult = permission ? findPermissionResult(context, permission.id) : undefined;
 				const results = [...binding.pendingTools.values()].map((pending) => ({
@@ -724,7 +732,7 @@ export class AntigravityRuntime {
 					unseenStart += 1;
 				}
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart),
+					buildPromptParts(context, fresh, unseenStart, replayFrom),
 					binding.initialize,
 				);
 				await this.modeChanges;

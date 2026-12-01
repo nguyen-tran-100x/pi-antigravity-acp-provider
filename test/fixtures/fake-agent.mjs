@@ -185,8 +185,10 @@ for await (const line of rl) {
 			for (const suffix of [".db", ".db-shm", ".db-wal"]) fs.writeFileSync(path.join(conversations, sessionId + suffix), "");
 			fs.writeFileSync(path.join(conversations, `${sessionId}.meta`), JSON.stringify({ cwd: params.cwd }));
 		}
+		const nativeTools = params._meta?.antigravity;
 		if (process.env.FAKE_AGENT_WRITE_RUN_WORKFLOW === "1" && params.cwd &&
-			!params._meta?.antigravity?.disabledTools?.includes("run_workflow")) {
+			(nativeTools?.enabledTools === undefined || nativeTools.enabledTools.includes("run_workflow")) &&
+			!nativeTools?.disabledTools?.includes("run_workflow")) {
 			const skillDir = path.join(params.cwd, "skills", "system", "run-workflow");
 			const skillFile = path.join(skillDir, "SKILL.md");
 			if (!fs.existsSync(skillFile)) {

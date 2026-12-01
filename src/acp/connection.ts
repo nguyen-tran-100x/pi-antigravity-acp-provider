@@ -57,7 +57,7 @@ export class AntigravityAcpConnection {
 	readonly process: AntigravityProcess;
 	readonly initialized: Promise<InitializeResponse>;
 	private readonly connection: ClientConnection;
-	private readonly nativeWorkflows: boolean;
+	private readonly sessionToolMetadata: { antigravity: { enabledTools?: string[]; disabledTools: string[] } };
 	private readonly diagnostics: AcpDiagnostics;
 	private readonly operationTimeoutMs: number;
 	private readonly promptIdleTimeoutMs: number;
@@ -72,7 +72,14 @@ export class AntigravityAcpConnection {
 
 	constructor(options: AntigravityConnectionOptions) {
 		this.handlers = options.handlers ?? {};
-		this.nativeWorkflows = options.nativeWorkflows ?? loadConfig().nativeWorkflows;
+		const { nativeWorkflows, enabledTools, disabledTools } = loadConfig();
+		const disabled = new Set(disabledTools);
+		// Suppress the built-in workflow skill unless opted in; a user deny always wins.
+		if (!(options.nativeWorkflows ?? nativeWorkflows)) disabled.add("run_workflow");
+		this.sessionToolMetadata = { antigravity: {
+			...(enabledTools === undefined ? {} : { enabledTools: enabledTools.filter((name) => !disabled.has(name)) }),
+			disabledTools: [...disabled],
+		} };
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
@@ -206,13 +213,6 @@ export class AntigravityAcpConnection {
 		);
 	}
 
-	private sessionToolMetadata() {
-		// run_workflow materializes its built-in skill into the workspace. Use the
-		// server's tool filter rather than deleting files or changing the session cwd.
-		// An explicit empty filter also clears a filter persisted by an older session.
-		return { antigravity: { disabledTools: this.nativeWorkflows ? [] : ["run_workflow"] } };
-	}
-
 	async newSession(
 		cwd: string,
 		signal?: AbortSignal,
@@ -221,7 +221,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata() }),
+				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -244,7 +244,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata() }),
+				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -262,7 +262,7 @@ export class AntigravityAcpConnection {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata() }),
+				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
 				this.operationTimeoutMs,
 				"session/resume",
 			),

@@ -103,7 +103,11 @@ Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (de
 - `permissions`: `yolo` (default), `auto_edit`, or `default`
 - `runtimeUpdates`: `automatic` (default), `notify`, or `manual` — see [`docs/RUNTIME-UPDATES.md`](docs/RUNTIME-UPDATES.md)
 - `toolActivity`: `compact` (default), `off`, or `full`
-- `nativeWorkflows`: `false` (default) — disables Antigravity's `run_workflow` tool via session metadata so it does not generate `skills/system/run-workflow/SKILL.md` in your workspace (requires a runtime supporting `disabledTools`; see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` and restart Pi to enable it.
+- `nativeWorkflows`: `false` (default) — excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in your workspace (see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` to let the tool lists below control its availability.
+- `enabledTools`: unset by default — allow only the listed Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. Set to `[]` to disable all built-in tools and keep the available Pi MCP tools.
+- `disabledTools`: `[]` (default) — deny the listed Antigravity built-in tool IDs, e.g. `["run_command", "generate_image"]`. The denylist wins when both lists are set. `run_workflow` is added to it while `nativeWorkflows` is `false`.
+
+Restart Pi after changing tool settings. These filters apply to new, loaded, and resumed ACP sessions. They do not filter Pi's `pi_*` MCP tools or replace permission controls, and require an ACP runtime that honors the metadata (verified on managed ACP 1.5.2).
 
 Saved ACP session bindings are stored beside `config.json` in `sessions.json`. Utility sessions (model discovery, quota, auth) run in `utility-cwd/` beside the config so they do not write into your workspace.
 

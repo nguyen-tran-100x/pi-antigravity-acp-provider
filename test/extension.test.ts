@@ -170,14 +170,26 @@ describe("extension entry point", () => {
 		Object.assign(ctx.ui, { input: vi.fn(async () => "") });
 		const result = outcome === "blocked" ? { content: [{ type: "text" as const, text: "Blocked" }], details: undefined }
 			: await tool.execute(call.id, call.arguments, undefined, undefined, { ...ctx, hasUI: outcome !== "headless" } as never);
-		const final = await stream([...messages, first, {
+		const history: Context["messages"] = [...messages, first, {
 			role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content,
 			isError: outcome === "blocked", timestamp: 2,
-		}], "question-session");
+		}];
+		const final = await stream(history, "question-session");
 		expect(final.stopReason).toBe("stop");
 		expect(final.content).toEqual([{ type: "text", text: outcome === "selected" ? "Answer: 2" : "Answer: cancel" }]);
-		const calls = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-		expect(calls.filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
+		const calls = () => fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+		expect(calls().filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
+		if (outcome === "selected") {
+			expect(calls().find((entry) => entry.method === "elicitation/response")?.result).toEqual({ action: "accept", content: { q1: "2" } });
+			const reloaded: Context["messages"] = JSON.parse(JSON.stringify([...history, final]));
+			const replay = await stream([...reloaded, user("Continue", 3)], "unbound-question-session");
+			expect(replay.stopReason).toBe("stop");
+			const prompt: Array<{ text?: string; resource?: { text?: string } }> = calls().filter((entry) => entry.method === "session/prompt").at(-1)!.prompt;
+			const replayedText = prompt.map((block) => block.text ?? block.resource?.text).join("\n");
+			expect(replayedText).toContain("Pick a color");
+			expect(replayedText).toContain('\\"2\\": Blue');
+			expect(replayedText).toContain('"q1":"2"');
+		}
 		await expect(tool.execute(call.id, call.arguments, undefined, undefined, ctx as never)).rejects.toThrow("already answered");
 	});
 

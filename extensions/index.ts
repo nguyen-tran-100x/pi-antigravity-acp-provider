@@ -42,6 +42,7 @@ import {
 import { acquireSharedRuntime, releaseSharedRuntime } from "../src/shared-runtime.js";
 import { runSetupWizard } from "../src/wizard.js";
 import { completeAntigravityArguments } from "./command-completions.js";
+import { QUESTION_HISTORY_LIMIT } from "../src/acp/elicitation.js";
 import { answerQuestionForm } from "./elicitation.js";
 
 export type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
@@ -127,7 +128,10 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		name: QUESTION_TOOL_NAME,
 		label: "Antigravity Question",
 		description: "Answers a question emitted by Antigravity ACP. Only request IDs emitted by the provider are valid.",
-		parameters: Type.Object({ requestId: Type.String({ minLength: 1, maxLength: 128 }) }),
+		parameters: Type.Object({
+			requestId: Type.String({ minLength: 1, maxLength: 128 }),
+			question: Type.String({ maxLength: QUESTION_HISTORY_LIMIT }),
+		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const form = runtime.getQuestion(params.requestId);

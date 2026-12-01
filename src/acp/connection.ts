@@ -153,9 +153,15 @@ export class AntigravityAcpConnection {
 				if (notification.update.sessionUpdate === "config_option_update") {
 					this.updateSessionState(notification.sessionId, notification.update);
 				} else if (notification.update.sessionUpdate === "current_mode_update") {
+					const { currentModeId } = notification.update;
 					const state = this.getSessionState(notification.sessionId);
-					if (state.modes) this.sessions.set(notification.sessionId, {
-						...state, modes: { ...state.modes, currentModeId: notification.update.currentModeId },
+					const selector = findSessionSelector(state, "mode");
+					this.sessions.set(notification.sessionId, {
+						...state,
+						...(state.modes ? { modes: { ...state.modes, currentModeId } } : {}),
+						...(selector && state.configOptions ? { configOptions: state.configOptions.map(
+							(option) => option === selector ? { ...selector, currentValue: currentModeId } : option,
+						) } : {}),
 					});
 				}
 				await this.handlers.onUpdate?.(notification);
@@ -230,7 +236,7 @@ export class AntigravityAcpConnection {
 		if (typeof response?.sessionId !== "string" || !response.sessionId) {
 			throw new AntigravityAcpError("protocol", "Invalid ACP new-session response");
 		}
-		const session = { ...response, ...decodeSessionState(response) };
+		const session = { ...this.sessions.get(response.sessionId), ...response, ...decodeSessionState(response) };
 		this.sessions.set(session.sessionId, session);
 		return session;
 	}
@@ -308,6 +314,7 @@ export class AntigravityAcpConnection {
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
 		await this.initialize(signal);
 		if (await this.setSelector(sessionId, "mode", modeId, signal)) return;
+		const previousModes = this.getSessionState(sessionId).modes;
 		await this.withAbort(
 			this.withDeadline(
 				this.connection.agent.request(methods.agent.session.setMode, { sessionId, modeId }),
@@ -317,7 +324,10 @@ export class AntigravityAcpConnection {
 			signal,
 		);
 		const state = this.getSessionState(sessionId);
-		if (state.modes) this.sessions.set(sessionId, { ...state, modes: { ...state.modes, currentModeId: modeId } });
+		// An empty legacy reply implies success only if no explicit mode state arrived.
+		if (previousModes && state.modes === previousModes) {
+			this.sessions.set(sessionId, { ...state, modes: { ...previousModes, currentModeId: modeId } });
+		}
 	}
 
 	getSessionState(sessionId: string): SessionState {

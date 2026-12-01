@@ -63,14 +63,13 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			enabledTools?: unknown;
 			disabledTools?: unknown;
 		};
-		const enabledTools = parseToolNames(parsed.enabledTools);
 		return {
 			permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "yolo",
 			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 			toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
 			nativeWorkflows: parsed.nativeWorkflows === true,
-			...(enabledTools === undefined ? {} : { enabledTools }),
-			disabledTools: parseToolNames(parsed.disabledTools) ?? [],
+			...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
+			disabledTools: parseToolNames(parsed.disabledTools),
 		};
 	} catch {
 		// Missing or malformed configuration uses the documented defaults.
@@ -78,8 +77,8 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false, disabledTools: [] };
 }
 
-function parseToolNames(value: unknown): string[] | undefined {
-	if (!Array.isArray(value)) return undefined;
+function parseToolNames(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
 	return [...new Set(value.filter((entry): entry is string => typeof entry === "string").map((name) => name.trim()).filter(Boolean))];
 }
 

@@ -62,8 +62,9 @@ describe("permission configuration", () => {
 		directories.push(directory);
 		const file = path.join(directory, "config.json");
 
-		fs.writeFileSync(file, JSON.stringify({ enabledTools: "view_file", disabledTools: false }));
 		expect(loadConfig(file)).not.toHaveProperty("enabledTools");
+		fs.writeFileSync(file, JSON.stringify({ enabledTools: "view_file", disabledTools: false }));
+		expect(loadConfig(file).enabledTools).toEqual([]);
 		expect(loadConfig(file).disabledTools).toEqual([]);
 
 		fs.writeFileSync(file, JSON.stringify({ enabledTools: ["search_web", "", 1, " search_web ", "read_url_content"], disabledTools: [" view_file ", null, "view_file"] }));

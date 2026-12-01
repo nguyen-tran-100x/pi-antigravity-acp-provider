@@ -32,7 +32,7 @@ import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { quotaExhaustion } from "./acp/quota.js";
 import { confirmsPermissionMode, permissionModeId, unsupportedPermissionMode } from "./acp/permission-policy.js";
 import { canonicalJson } from "./acp/runtime-manifest.js";
-import { elicitationForm, elicitationResult, type QuestionForm } from "./acp/elicitation.js";
+import { elicitationForm, elicitationResult, questionHistory, type QuestionForm } from "./acp/elicitation.js";
 import { AcpSessionStore } from "./acp/session-store.js";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse } from "./acp/session-state.js";
 import { parseUsageQuota, type AntigravityQuotaSnapshot } from "./acp/usage-quota.js";
@@ -1124,7 +1124,9 @@ export class AntigravityRuntime {
 		const id = crypto.randomUUID();
 		this.questions.set(id, form);
 		try {
-			const result = await this.requestPiTool(binding, { id, name: QUESTION_TOOL_NAME, arguments: { requestId: id } });
+			const result = await this.requestPiTool(binding, {
+				id, name: QUESTION_TOOL_NAME, arguments: { requestId: id, question: questionHistory(form) },
+			});
 			return elicitationResult(form, result);
 		} finally {
 			this.questions.delete(id);

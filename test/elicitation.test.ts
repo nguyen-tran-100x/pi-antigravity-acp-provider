@@ -43,6 +43,24 @@ describe("native question forms", () => {
 		expect(await answerQuestionForm(form, view)).toEqual({ action: "accept", content: { color: "b" } });
 	});
 
+	it("shows the question before collecting answers and lets optional arrays be skipped", async () => {
+		const view = ui();
+		view.input.mockResolvedValueOnce("staging");
+		view.select.mockResolvedValueOnce("Skip").mockResolvedValueOnce("Submit answers");
+		const response = await answerQuestionForm({
+			message: "Where should the changes go?",
+			schema: {
+				properties: { environment: { type: "string" }, tags: { type: "array", items: { type: "string", enum: ["test"] }, minItems: 1 } },
+				required: ["environment"],
+			},
+		}, view);
+		expect(view.input.mock.calls[0]?.[0]).toContain("Where should the changes go?");
+		expect(view.select.mock.calls[0]?.[0]).toContain("Where should the changes go?");
+		expect(view.select.mock.calls[0]?.[1]).toContain("Skip");
+		expect(view.notify).not.toHaveBeenCalled();
+		expect(response).toEqual({ action: "accept", content: { environment: "staging" } });
+	});
+
 	it("cancels on dismissal, abort, unavailable UI, or unsupported fields", async () => {
 		const view = ui();
 		view.select.mockResolvedValue(undefined);

@@ -114,6 +114,14 @@ describe("PiEventWriter", () => {
 			details: { reason: "account_exhausted", model: "test" },
 		}]);
 	});
+
+	it("redacts all cookie values from assistant errors and diagnostics", () => {
+		const writer = new PiEventWriter(model);
+		writer.fail(new AntigravityAcpError("auth", "Cookie: theme=private-one; sid=private-two\nSet-Cookie: csrf=private-three; Path=/\nLogin failed"));
+		const message = "Cookie: <redacted>\nSet-Cookie: <redacted>\nLogin failed";
+		expect(writer.message.errorMessage).toBe(message);
+		expect(writer.message.diagnostics?.[0]).toMatchObject({ error: { message } });
+	});
 });
 
 describe("mapSessionUpdate tool activity", () => {

@@ -58,6 +58,8 @@ for await (const line of rl) {
 		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}) }) + "\n");
 	if (id === "question-1" && method === undefined) {
 		if (elicitationPromptId === undefined) continue;
+		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+			JSON.stringify({ method: "elicitation/response", result: message.result }) + "\n");
 		const answer = message.result?.action === "accept" ? message.result.content?.q1 : message.result?.action;
 		send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: {
 			sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Answer: ${answer}` },
@@ -197,6 +199,12 @@ for await (const line of rl) {
 			}
 		}
 		mcpServer = params.mcpServers?.find((server) => server.type === "http");
+		if (scenario === "config-options-early") {
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
+				update: { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() } } });
+			send({ jsonrpc: "2.0", id, result: { sessionId } });
+			continue;
+		}
 		send({
 			jsonrpc: "2.0",
 			id,
@@ -254,8 +262,8 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Mode change refused" } });
 			continue;
 		}
-		mode = params.modeId;
-		if (process.env.FAKE_AGENT_EMIT_MODE_UPDATES === "1") {
+		if (scenario !== "legacy-mode-contradiction") mode = params.modeId;
+		if (process.env.FAKE_AGENT_EMIT_MODE_UPDATES === "1" || scenario === "legacy-mode-contradiction") {
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
 				update: { sessionUpdate: "current_mode_update", currentModeId: mode } } });
 		}
@@ -294,10 +302,10 @@ for await (const line of rl) {
 			else send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
-		if (scenario === "mode-drift" || scenario === "config-options-mode-drift") {
+		if (scenario === "mode-drift" || scenario === "config-options-mode-drift" || scenario === "config-options-legacy-mode-drift") {
 			mode = "yolo";
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
-				update: modern ? { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() }
+				update: scenario === "config-options-mode-drift" ? { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() }
 					: { sessionUpdate: "current_mode_update", currentModeId: mode } } });
 		}
 		if (text === "stream progress" || text === "native work" || text === "native stuck") {

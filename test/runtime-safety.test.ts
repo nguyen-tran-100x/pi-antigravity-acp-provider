@@ -84,7 +84,7 @@ describe("permission policy and lifecycle", () => {
 		expect(entries().filter((entry) => entry.method === "session/prompt")).toHaveLength(1);
 	});
 
-	it.each(["mode-drift", "config-options-mode-drift"])("closes a server that unexpectedly changes permission policy: %s", async (scenario) => {
+	it.each(["mode-drift", "config-options-mode-drift", "config-options-legacy-mode-drift"])("closes a server that unexpectedly changes permission policy: %s", async (scenario) => {
 		const { runtime } = setup(scenario, "default");
 		const message = await turn(runtime, [user("hello")]);
 		expect(message.stopReason).toBe("error"); expect(message.errorMessage).toContain("permission mode unexpectedly");
@@ -141,7 +141,7 @@ describe("early lifecycle and setup cancellation", () => {
 describe("host permission mode negotiation", () => {
 	const hostModes = ["default", "accept-edits", "auto", "plan"];
 
-	it.each([undefined, "config-options"])("confirms the advertised edit-policy alias (%s)", async (scenario) => {
+	it.each([undefined, "config-options", "config-options-early"])("confirms the advertised edit-policy alias (%s)", async (scenario) => {
 		const { runtime, entries } = setup(scenario, "auto_edit", undefined, { modeIds: hostModes });
 		expect((await turn(runtime, [user("hello")])).stopReason).toBe("stop");
 		expect(entries().find((entry) => entry.method === "session/prompt")?.mode).toBe("accept-edits");
@@ -170,8 +170,8 @@ describe("host permission mode negotiation", () => {
 		expect(connections).toHaveLength(1);
 	});
 
-	it("rejects an ignored alias selection", async () => {
-		const { runtime, entries } = setup("config-options-ignored-mode", "auto_edit", undefined, { modeIds: hostModes });
+	it.each(["config-options-ignored-mode", "legacy-mode-contradiction"])("rejects an ignored alias selection (%s)", async (scenario) => {
+		const { runtime, entries } = setup(scenario, "auto_edit", undefined, { modeIds: hostModes });
 		expect((await turn(runtime, [user("hello")])).errorMessage).toContain("did not confirm");
 		expect(entries().some((entry) => entry.method === "session/prompt")).toBe(false);
 	});

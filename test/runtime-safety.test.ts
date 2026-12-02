@@ -20,6 +20,7 @@ import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 const model: Model<"antigravity-acp"> = { id: "gemini-test", name: "Test", api: "antigravity-acp", provider: "antigravity-acp", baseUrl: "", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000000, maxTokens: 8192 };
 const tools = [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }];
+const toolImage = { type: "image" as const, data: "dG9vbA==", mimeType: "image/png" };
 const roots: string[] = [];
 const runtimes: AntigravityRuntime[] = [];
 afterEach(async () => {
@@ -535,13 +536,17 @@ describe("steering during Pi tool continuations", () => {
 	it.each([
 		["use bridge", "after"],
 		["use bridge", "before"],
+		["use bridge", "rewritten"],
 		["permission", "after"],
 		["native question", "after"],
 	] as const)("sends the steer immediately when it arrives with a %s result (%s)", async (request, order) => {
 		const { runtime, connections, entries } = setup(undefined, "default");
 		const options = { sessionId: "steered", apiKey: "test-key" };
-		const messages = [user(request)];
-		const first = await drain(runtime.stream(model, { tools, messages }, options));
+		const original = user(request);
+		const older = order === "rewritten"
+			? Array.from({ length: 4 }, (_, index) => user(`Older untrusted context ${index}`, index - 4))
+			: [];
+		const first = await drain(runtime.stream(model, { tools, messages: [...older, original] }, options));
 		expect(first.stopReason).toBe("toolUse");
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (!call) throw new Error("missing Pi tool");
@@ -549,15 +554,16 @@ describe("steering during Pi tool continuations", () => {
 			: (request === "use bridge" ? "x".repeat(40_000) : "") + "Pi result";
 		const result: Context["messages"][number] = {
 			role: "toolResult", toolCallId: call.id, toolName: call.name,
-			content: [{ type: "text", text: resultText }],
+			content: [{ type: "text", text: resultText }, ...(request === "use bridge" ? [toolImage] : [])],
 			...(request === "permission" ? {
 				details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "allow-once", cancelled: false },
 			} : {}),
 			isError: false, timestamp: 2,
 		};
-		const steer = user("Please stop and summarize instead.", 3);
-		const continued = [...messages, first, ...(order === "after" ? [result, steer] : [steer, result])];
-		const response = await drain(runtime.stream(model, { tools, messages: continued }, options));
+		const steers = request === "use bridge" ? [user("Include the image in your explanation.", 3)] : [];
+		steers.push(user("Please stop and summarize instead.", 4));
+		const continued = [original, first, ...(order === "before" ? [...steers, result] : [result, ...steers])];
+		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, { tools, messages: continued }, options));
 
 		expect(response.stopReason).toBe("stop");
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");
@@ -569,6 +575,9 @@ describe("steering during Pi tool continuations", () => {
 			}) }),
 		]));
 		expect(JSON.stringify(prompts[1]?.prompt)).toContain(request === "native question" ? "q1" : "Pi result");
+		if (request === "use bridge") expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([
+			toolImage, { type: "text", text: "Include the image in your explanation." },
+		]));
 		expect(connections).toHaveLength(2);
 		expect(connections[0]?.process.alive).toBe(false);
 	});
@@ -721,12 +730,12 @@ describe("abort cleanup", () => {
 		}, { timeout: 2000 });
 
 		const second = await Promise.race([
-			drain(runtime.stream(model, {
+			drain(runtime.stream({ ...model, input: ["text", "image"] }, {
 				tools,
 				messages: [
 					user("bridge"),
 					first,
-					{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "late tool result" }], isError: false, timestamp: 2 },
+					{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "late tool result" }, toolImage], isError: false, timestamp: 2 },
 					...(steered ? [user("Summarize instead.", 3)] : []),
 				],
 			}, { sessionId: "early-end", apiKey: "test-key" })),
@@ -736,6 +745,7 @@ describe("abort cleanup", () => {
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");
 		expect(prompts).toHaveLength(2);
 		expect(JSON.stringify(prompts[1]?.prompt)).toContain("late tool result");
+		expect(prompts[1]?.prompt).toContainEqual(toolImage);
 		if (steered) expect(prompts[1]?.prompt).toEqual(expect.arrayContaining([{ type: "text", text: "Summarize instead." }]));
 	});
 

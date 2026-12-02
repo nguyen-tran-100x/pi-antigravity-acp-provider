@@ -81,5 +81,11 @@
     "typebox": "1.4.7",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
+  },
+  "overrides": {
+    "@earendil-works/pi-coding-agent": {
+      "cross-spawn": "7.1.2",
+      "minimatch": "11.0.10"
+    }
   }
 }

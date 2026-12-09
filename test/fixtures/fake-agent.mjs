@@ -22,10 +22,12 @@ let mode = scenario === "native-cli" ? "auto" : "default";
 let effort = "high";
 let permissionPromptId;
 let elicitationPromptId;
+let activePromptSessionId = "fake-session";
+let sessionCounter = 0;
 let formElicitation = false;
 let hangingPromptId;
 let bridgePromptId;
-let mcpServer;
+const mcpServersBySession = new Map();
 const tracksAuth = scenario === "headless-auth" || scenario === "browser-auth";
 let authMode = process.env.GEMINI_API_KEY ? "environment key" : "Google account";
 // Set while the resource-exhausted scenario waits for the client to answer its permission request.
@@ -80,7 +82,7 @@ for await (const line of rl) {
 		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
 			JSON.stringify({ method: "elicitation/response", result: message.result }) + "\n");
 		const answer = message.result?.action === "accept" ? message.result.content?.q1 : message.result?.action;
-		send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: {
+		send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: activePromptSessionId, update: {
 			sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Answer: ${answer}` },
 		} } });
 		send({ jsonrpc: "2.0", id: elicitationPromptId, result: { stopReason: "end_turn" } });
@@ -100,7 +102,7 @@ for await (const line of rl) {
 			jsonrpc: "2.0",
 			method: "session/update",
 			params: {
-				sessionId: "fake-session",
+				sessionId: activePromptSessionId,
 				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Decision: ${decision}` } },
 			},
 		});
@@ -204,9 +206,14 @@ for await (const line of rl) {
 		// agy writes a conversation store per new session; opt-in, and only under an explicit GEMINI_HOME.
 		const conversations = process.env.FAKE_AGENT_CONVERSATIONS && process.env.GEMINI_HOME?.trim()
 			? path.join(process.env.GEMINI_HOME, "antigravity-acp", "conversations") : undefined;
+		sessionCounter += 1;
 		const sessionId = scenario === "failed-replacement" || scenario === "provisional-refusal"
-			? "provisional-session"
-			: conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid" ? randomUUID() : "fake-session";
+			? (sessionCounter === 1 ? "provisional-session" : `provisional-session-${sessionCounter}`)
+			: conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid"
+				? randomUUID()
+				: sessionCounter === 1 ? "fake-session" : `fake-session-${sessionCounter}`;
+		quotaPrompts.delete(sessionId);
+		mode = scenario === "native-cli" ? "auto" : "default";
 		if (conversations) {
 			fs.mkdirSync(conversations, { recursive: true });
 			for (const suffix of [".db", ".db-shm", ".db-wal"]) fs.writeFileSync(path.join(conversations, sessionId + suffix), "");
@@ -223,7 +230,7 @@ for await (const line of rl) {
 				fs.writeFileSync(skillFile, "# generated run-workflow\n");
 			}
 		}
-		mcpServer = params.mcpServers?.find((server) => server.type === "http");
+		mcpServersBySession.set(sessionId, params.mcpServers?.find((server) => server.type === "http"));
 		if (scenario === "config-options-early") {
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
 				update: { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() } } });
@@ -250,6 +257,7 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Restore unavailable" } });
 			continue;
 		}
+		mcpServersBySession.set(params.sessionId, params.mcpServers?.find((server) => server.type === "http"));
 		send({
 			jsonrpc: "2.0",
 			id,
@@ -299,6 +307,8 @@ for await (const line of rl) {
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
 		if (scenario === "failed-replacement") process.exit(1);
+		const mcpServer = mcpServersBySession.get(params.sessionId);
+		activePromptSessionId = params.sessionId;
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 		// agy runs these slash commands itself instead of prompting the model.
 		const joined = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
@@ -426,7 +436,7 @@ for await (const line of rl) {
 						{ optionId: "allow-once", name: "Allow once", kind: "allow_once" },
 						{ optionId: "reject-once", name: "Reject", kind: "reject_once" },
 					],
-				} }), 20);
+				} }), 8);
 			});
 			void Promise.all([bridge, decision]).then(([result, choice]) => {
 				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${result}|${choice}` } });
@@ -442,11 +452,11 @@ for await (const line of rl) {
 			const invocation = text.includes("parallel")
 				? Promise.all([
 						text.includes("reversed")
-							? new Promise((resolve) => setTimeout(resolve, 50)).then(() => invokeMcpTool(mcpServer, "first"))
+							? new Promise((resolve) => setTimeout(resolve, 10)).then(() => invokeMcpTool(mcpServer, "first"))
 							: invokeMcpTool(mcpServer, "first"),
 						text.includes("reversed")
 							? invokeMcpTool(mcpServer, "second")
-							: new Promise((resolve) => setTimeout(resolve, 50)).then(() => invokeMcpTool(mcpServer, "second")),
+							: new Promise((resolve) => setTimeout(resolve, 10)).then(() => invokeMcpTool(mcpServer, "second")),
 					]).then((results) => results.join(","))
 				: invokeMcpTool(mcpServer, "from gemini", () => {
 					if (scenario !== "early-tool-turn-end") return;

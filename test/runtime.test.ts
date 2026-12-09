@@ -301,7 +301,7 @@ describe("AntigravityRuntime", () => {
 				{ sessionId: "rewind-session", apiKey: "test-key" },
 			);
 			for await (const _event of first.stream) void _event;
-			const firstGeneration = (await runtime.snapshot()).processes[0]?.generation;
+			const firstProcess = (await runtime.snapshot()).processes[0];
 
 			const second = runtime.stream(
 				model,
@@ -314,8 +314,9 @@ describe("AntigravityRuntime", () => {
 				{ sessionId: "rewind-session", apiKey: "test-key" },
 			);
 			for await (const _event of second.stream) void _event;
-			const secondGeneration = (await runtime.snapshot()).processes[0]?.generation;
-			expect(secondGeneration).not.toBe(firstGeneration);
+			const secondProcess = (await runtime.snapshot()).processes[0];
+			expect(secondProcess?.sessionId).not.toBe(firstProcess?.sessionId);
+			expect(secondProcess?.generation).toBe(firstProcess?.generation);
 		} finally {
 			await runtime.close();
 		}
@@ -332,7 +333,7 @@ describe("AntigravityRuntime", () => {
 		try {
 			const first = runtime.stream(model, firstContext, { sessionId: "system-delta", apiKey: "test-key" });
 			for await (const _event of first.stream) void _event;
-			const generation = (await runtime.snapshot()).processes[0]?.generation;
+			const firstProcess = (await runtime.snapshot()).processes[0];
 			const second = runtime.stream(model, normalizeContext({
 				messages: [
 					...firstContext.messages,
@@ -343,7 +344,9 @@ describe("AntigravityRuntime", () => {
 			}), { sessionId: "system-delta", apiKey: "test-key" });
 			for await (const _event of second.stream) void _event;
 			expect(second.message.stopReason).toBe("stop");
-			expect((await runtime.snapshot()).processes[0]?.generation).not.toBe(generation);
+			const secondProcess = (await runtime.snapshot()).processes[0];
+			expect(secondProcess?.sessionId).not.toBe(firstProcess?.sessionId);
+			expect(secondProcess?.generation).toBe(firstProcess?.generation);
 		} finally {
 			await runtime.close();
 		}

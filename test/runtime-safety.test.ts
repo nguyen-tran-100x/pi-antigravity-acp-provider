@@ -376,6 +376,55 @@ describe("session lifecycle", () => {
 		expect(connections).toHaveLength(3);
 	});
 
+	it("borrows an idle warm persistent connection for one-off requests and cleans up throwaway conversation files on exit", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		vi.stubEnv("PI_CODING_AGENT_DIR", fixture.root);
+		vi.stubEnv("FAKE_AGENT_CONVERSATIONS", "uuid");
+		const acp = path.join(fixture.root, "antigravity-acp-provider", "gemini", "antigravity-acp");
+		const conversations = path.join(acp, "conversations");
+		fs.mkdirSync(conversations, { recursive: true });
+		try {
+			const { runtime, connections, entries } = setup(undefined, "yolo", store);
+			const first = await drain(runtime.stream(model, { tools, messages: [user("start")] }, { sessionId: "main-session", apiKey: "test-key" }));
+			expect(first.stopReason).toBe("stop");
+			expect(connections).toHaveLength(1);
+			const mainSessionId = (await runtime.snapshot()).processes[0]!.sessionId;
+
+			for (const id of [randomUUID(), randomUUID()]) {
+				const oneOff = await drain(runtime.stream(model, { messages: [user("summarize")] }, { sessionId: id, cacheRetention: "none", apiKey: "test-key" }));
+				expect(oneOff.stopReason).toBe("stop");
+				expect(store.get(id)).toBeUndefined();
+			}
+
+			// Zero extra OS processes spawned; persistent session and its MCP bridge remain intact.
+			expect(connections).toHaveLength(1);
+			expect((await runtime.snapshot()).bindings).toBe(1);
+			expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(3);
+
+			const bridgeTurn = await drain(runtime.stream(model, { tools, messages: [user("start"), first, user("use bridge", 2)] }, { sessionId: "main-session", apiKey: "test-key" }));
+			expect(bridgeTurn.stopReason).toBe("toolUse");
+			const call = bridgeTurn.content.find((block) => block.type === "toolCall");
+			if (call?.type !== "toolCall") throw new Error("missing tool call on persistent session after borrow");
+			const finished = await drain(runtime.stream(model, {
+				tools,
+				messages: [user("start"), first, user("use bridge", 2), bridgeTurn, {
+					role: "toolResult", toolCallId: call.id, toolName: call.name,
+					content: [{ type: "text", text: "still works" }], isError: false, timestamp: 3,
+				}],
+			}, { sessionId: "main-session", apiKey: "test-key" }));
+			expect(finished.stopReason).toBe("stop");
+			expect(connections).toHaveLength(1);
+
+			await runtime.close();
+			expect(fs.readdirSync(conversations).sort()).toEqual(
+				[".db", ".db-shm", ".db-wal", ".meta"].map((suffix) => mainSessionId + suffix).sort(),
+			);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("resumes a one-off request's parked permission and then drops its binding", async () => {
 		const { runtime, connections } = setup(undefined, "default");
 		const options = { sessionId: randomUUID(), cacheRetention: "none" as const, apiKey: "test-key" };
@@ -506,7 +555,10 @@ describe("instruction updates during continuations", () => {
 		expect(third.stopReason).toBe("stop");
 		const prompts = next.entries().filter((entry) => entry.method === "session/prompt");
 		expect(JSON.stringify(prompts.at(-1)?.prompt)).toContain("UPDATED_RULE");
-		if (!restart) expect(firstRuntime.connections).toHaveLength(2);
+		if (!restart) {
+			expect(firstRuntime.connections).toHaveLength(1);
+			expect(firstRuntime.entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+		}
 	});
 
 	it("preserves instructions arriving during a permission continuation", async () => {

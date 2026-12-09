@@ -52,6 +52,13 @@ export interface ToolOmission {
 	reason: string;
 }
 
+type CachedToolProjection =
+	| { kind: "tool"; mcpName: string; piName: string; description: string; inputSchema: Record<string, unknown>; originalSchema: Tool["parameters"] }
+	| { kind: "omitted"; omission: ToolOmission }
+	| { kind: "internal" };
+
+const toolProjectionCache = new WeakMap<Tool, CachedToolProjection>();
+
 export function piToolFingerprint(tools: readonly Tool[]): string {
 	const omissions: ToolOmission[] = [];
 	const projected = projectTools(tools, omissions);
@@ -72,12 +79,30 @@ export class PiMcpBridge {
 	readonly fingerprint: string;
 	readonly omissions: ToolOmission[] = [];
 	private readonly token = crypto.randomUUID().replaceAll("-", "");
+	private readonly expectedBearer: Buffer;
 	private readonly tools: BridgeTool[];
+	private readonly toolsByName: Map<string, BridgeTool>;
+	private readonly listedToolsResponse: {
+		tools: Array<{
+			name: string;
+			description: string;
+			inputSchema: { type: "object"; properties?: Record<string, object> };
+		}>;
+	};
 	private server: ReturnType<typeof createServer> | undefined;
 	private url: string | undefined;
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
+		this.expectedBearer = Buffer.from(`Bearer ${this.token}`);
 		this.tools = projectTools(options.tools, this.omissions);
+		this.toolsByName = new Map(this.tools.map((tool) => [tool.mcpName, tool]));
+		this.listedToolsResponse = {
+			tools: this.tools.map((tool) => ({
+				name: tool.mcpName,
+				description: tool.description,
+				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
+			})),
+		};
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 	}
 
@@ -131,7 +156,7 @@ export class PiMcpBridge {
 			response.writeHead(405).end();
 			return;
 		}
-		if (!validBearerToken(request.headers.authorization, this.token)) {
+		if (!validBearerToken(request.headers.authorization, this.expectedBearer)) {
 			response.writeHead(401).end();
 			return;
 		}
@@ -140,15 +165,9 @@ export class PiMcpBridge {
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
 		);
-		protocol.setRequestHandler(ListToolsRequestSchema, () => ({
-			tools: this.tools.map((tool) => ({
-				name: tool.mcpName,
-				description: tool.description,
-				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
-			})),
-		}));
+		protocol.setRequestHandler(ListToolsRequestSchema, () => this.listedToolsResponse);
 		protocol.setRequestHandler(CallToolRequestSchema, async (call, extra) => {
-			const tool = this.tools.find((candidate) => candidate.mcpName === call.params.name);
+			const tool = this.toolsByName.get(call.params.name);
 			if (!tool) return toolError("Unknown or inactive Pi tool");
 			const args = call.params.arguments ?? {};
 			try {
@@ -223,30 +242,57 @@ export class PiMcpBridge {
 	}
 }
 
+function inspectSingleTool(tool: Tool): CachedToolProjection {
+	let cached = toolProjectionCache.get(tool);
+	if (cached && (cached.kind !== "tool" || (cached.piName === tool.name && cached.description === tool.description && cached.originalSchema === tool.parameters))) {
+		return cached;
+	}
+	if (tool.name === PERMISSION_TOOL_NAME || tool.name === QUESTION_TOOL_NAME) {
+		cached = { kind: "internal" };
+		toolProjectionCache.set(tool, cached);
+		return cached;
+	}
+	const mcpName = `pi_${tool.name}`.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 64);
+	if (!mcpName) {
+		cached = { kind: "omitted", omission: { name: tool.name, reason: "duplicate or invalid projected name" } };
+		toolProjectionCache.set(tool, cached);
+		return cached;
+	}
+	const projected = projectToolSchema(tool.parameters);
+	if ("reason" in projected) {
+		cached = { kind: "omitted", omission: { name: tool.name, reason: `schema omitted (${projected.reason})` } };
+		toolProjectionCache.set(tool, cached);
+		return cached;
+	}
+	const inputSchema = projected.schema;
+	cached = {
+		kind: "tool",
+		mcpName,
+		piName: tool.name,
+		description: tool.description,
+		inputSchema,
+		originalSchema: tool.parameters,
+	};
+	toolProjectionCache.set(tool, cached);
+	return cached;
+}
+
 function projectTools(tools: readonly Tool[], omissions: ToolOmission[]): BridgeTool[] {
 	const output: BridgeTool[] = [];
 	const names = new Set<string>();
 	for (const tool of tools) {
-		if (tool.name === PERMISSION_TOOL_NAME || tool.name === QUESTION_TOOL_NAME) continue;
-		const mcpName = `pi_${tool.name}`.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 64);
-		if (!mcpName || names.has(mcpName)) {
+		const inspected = inspectSingleTool(tool);
+		if (inspected.kind === "internal") continue;
+		if (inspected.kind === "omitted") {
+			omissions.push(inspected.omission);
+			continue;
+		}
+		if (names.has(inspected.mcpName)) {
 			omissions.push({ name: tool.name, reason: "duplicate or invalid projected name" });
 			continue;
 		}
-		const projected = projectToolSchema(tool.parameters);
-		if ("reason" in projected) {
-			omissions.push({ name: tool.name, reason: `schema omitted (${projected.reason})` });
-			continue;
-		}
-		const inputSchema = projected.schema;
-		names.add(mcpName);
-		output.push({
-			mcpName,
-			piName: tool.name,
-			description: tool.description,
-			inputSchema,
-			originalSchema: tool.parameters,
-		});
+		names.add(inspected.mcpName);
+		output.push(inspected);
 	}
 	return output;
 }
@@ -260,12 +306,13 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
 		if (size > BODY_LIMIT) throw new AntigravityAcpError("invalid_input", "MCP request body is too large");
 		chunks.push(bytes);
 	}
-	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	const text = chunks.length === 1 ? chunks[0]!.toString("utf8") : Buffer.concat(chunks).toString("utf8");
+	return JSON.parse(text);
 }
 
-function validBearerToken(header: string | undefined, token: string): boolean {
-	const actual = Buffer.from(header ?? "");
-	const expected = Buffer.from(`Bearer ${token}`);
+function validBearerToken(header: string | undefined, expected: Buffer): boolean {
+	if (!header || Buffer.byteLength(header) !== expected.byteLength) return false;
+	const actual = Buffer.from(header);
 	return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
 }
 

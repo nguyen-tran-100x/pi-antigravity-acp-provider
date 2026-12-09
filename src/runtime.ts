@@ -64,9 +64,11 @@ import { usageFromPrompt } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
 
 const PERMISSION_TIMEOUT_MS = 120_000;
-const TOOL_BATCH_MS = 100;
+const DEFAULT_TOOL_BATCH_MS = 30;
 const QUOTA_CACHE_MS = 60_000;
 const QUOTA_TIMEOUT_MS = 30_000;
+const settledMessageFingerprints = new WeakMap<Context["messages"][number], string>();
+const EMPTY_MESSAGES_FINGERPRINT = createHash("sha256").update("").digest("hex");
 
 type AntigravityModel = Model<"antigravity-acp">;
 
@@ -142,6 +144,7 @@ export interface PermissionToolResult {
 export interface AntigravityRuntimeOptions {
 	maxBindings?: number;
 	idleMs?: number;
+	toolBatchMs?: number;
 	toolActivityMode?: ToolActivityMode;
 }
 
@@ -186,6 +189,8 @@ export class AntigravityRuntime {
 	private readonly sessionEpochs = new Map<string, number>();
 	private readonly busyKeys = new Map<string, number>();
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
+	private readonly connectionRefs = new Map<AntigravityAcpConnection, number>();
+	private readonly deferredThrowawaySessions = new Map<AntigravityAcpConnection, Set<string>>();
 	private readonly queues = new Map<string, Promise<void>>();
 	private readonly sessionCwds = new Map<string, string>();
 	private readonly sessionBuiltinTools = new Map<string, (name: string) => boolean>();
@@ -201,6 +206,7 @@ export class AntigravityRuntime {
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly maxBindings: number;
 	private readonly idleMs: number;
+	private readonly toolBatchMs: number;
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
 	private toolActivityMode: ToolActivityMode;
@@ -220,6 +226,7 @@ export class AntigravityRuntime {
 		this.sessionStore = this.usesNativeCli ? undefined : sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
 		this.idleMs = positiveInt(options?.idleMs ?? process.env.PI_ANTIGRAVITY_BINDING_IDLE_MS, DEFAULT_BINDING_IDLE_MS, 1);
+		this.toolBatchMs = positiveInt(options?.toolBatchMs ?? process.env.PI_ANTIGRAVITY_TOOL_BATCH_MS, DEFAULT_TOOL_BATCH_MS, 1);
 	}
 
 	get usesNativeCli(): boolean {
@@ -272,16 +279,21 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		const cwd = resolveUtilityCwd();
 		const connection = this.createConnection({ cwd }, apiKey);
+		let sessionId: string | undefined;
 		try {
 			const initialize = await connection.initialize(signal);
 			this.assertEpoch(epoch);
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
 			const session = await connection.newSession(cwd, signal);
+			sessionId = session.sessionId;
 			this.assertEpoch(epoch);
 			return sessionModels(session)?.availableModels ?? [];
 		} finally {
 			await connection.close();
+			if (!this.usesNativeCli && sessionId && !connection.process.alive) {
+				removeConversation(sessionId, providerAcpDirectory());
+			}
 		}
 	}
 
@@ -611,6 +623,7 @@ export class AntigravityRuntime {
 			cancelPiTools(binding, "Provider shut down before Pi returned the tool result");
 		}
 		this.resolvedBindings.clear();
+		this.connectionRefs.clear();
 		this.syncIdleCleanupTimer(true);
 		// Includes authentication/discovery and sessions still initializing, not just warm bindings.
 		await Promise.allSettled([...this.activeConnections].map((connection) => connection.close()));
@@ -645,19 +658,25 @@ export class AntigravityRuntime {
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const tools = context.tools ?? [];
+			const toolFingerprint = piToolFingerprint(tools);
 			const acpModelId = resolveAcpModelId(model, options.reasoning);
 			const apiKey = this.usesNativeCli ? undefined : options.apiKey;
 			let binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			// Check before continuation early returns as well as before fresh prompts.
-			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode ||
-				binding.toolFingerprint !== piToolFingerprint(tools)) {
-				await this.invalidateBinding(binding);
+			if (isConnectionDead(binding.connection)) {
+				await this.dropBinding(key, binding, "keep");
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
-			} else if (isConnectionDead(binding.connection)) {
-				await this.dropBinding(key, binding, "keep");
+			} else if (
+				binding.turnCompletion !== undefined &&
+				(binding.mode !== this.permissionMode ||
+					this.confirmedMode(binding) !== this.permissionMode ||
+					binding.toolFingerprint !== toolFingerprint)
+			) {
+				// A parked turn cannot change policy or MCP tool projection mid-prompt.
+				// Idle bindings rebuild in-place inside the session queue below without respawning.
+				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
 			}
@@ -747,14 +766,18 @@ export class AntigravityRuntime {
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				// A queued caller may hold an obsolete binding after shutdown/mode changes.
 				binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
+				const messageHashes = context.messages.map(messageFingerprint);
 				while (
 					binding.needsReconstruction || binding.mode !== this.permissionMode ||
 					this.confirmedMode(binding) !== this.permissionMode ||
-					binding.toolFingerprint !== piToolFingerprint(tools) ||
+					binding.toolFingerprint !== toolFingerprint ||
 					context.messages.length < binding.messageCount ||
-					messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-						binding.historyFingerprint
+					hashFingerprints(messageHashes, binding.messageCount) !== binding.historyFingerprint
 				) {
+					if (this.canRebuildInPlace(binding, credentialIdentity(apiKey))) {
+						await this.rebuildBindingSession(binding, key, epoch, sessionEpoch, acpModelId, tools, toolFingerprint, options.signal);
+						break;
+					}
 					await this.dropBinding(key, binding, "invalidate");
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 					binding = await this.getBinding(key, model, acpModelId, apiKey, writer, tools, options.signal);
@@ -799,7 +822,7 @@ export class AntigravityRuntime {
 				binding.instructionsFingerprint = instructionFingerprint(context);
 				binding.needsReconstruction = false;
 				binding.pendingContextCount = context.messages.length;
-				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
+				binding.pendingContextFingerprint = hashFingerprints(messageHashes);
 				binding.contextUsed = undefined;
 				binding.inferences = 0;
 				binding.turnCompletion = new Promise<"returned" | "failed">((resolve) => {
@@ -1035,7 +1058,7 @@ export class AntigravityRuntime {
 
 	private async createBinding(
 		key: string,
-		model: AntigravityModel,
+		_model: AntigravityModel,
 		acpModelId: string,
 		apiKey: string | undefined,
 		credentialId: string,
@@ -1045,38 +1068,63 @@ export class AntigravityRuntime {
 		signal?: AbortSignal,
 	): Promise<Binding> {
 		const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
+		const ephemeral = key.startsWith("ephemeral:");
 		const cwd = (piSessionId ? this.sessionCwds.get(piSessionId) : undefined) ?? process.cwd();
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
+		let earlyBridgePromise: Promise<{ bridge: PiMcpBridge; mcpServer: Awaited<ReturnType<PiMcpBridge["start"]>> }> | undefined;
+		let sessionIdForCleanup: string | undefined;
 		const epoch = this.bindingEpoch;
 		const sessionEpoch = this.sessionEpoch(key);
 		const nativeMode = this.usesNativeCli ? this.permissionMode : undefined;
-		const connection = this.createConnection({
+		const sessionHandlers = {
+			onUpdate: (notification: SessionNotification) => this.consumeUpdate(binding, notification),
+			onPermission: (request: RequestPermissionRequest) => this.requestPermission(binding, request),
+			onElicitation: (request: CreateElicitationRequest) => this.requestElicitation(binding, request),
+		};
+		const borrowedHost = ephemeral ? this.findBorrowableHost(credentialId, cwd, nativeMode) : undefined;
+		const connection = borrowedHost?.connection ?? this.createConnection({
 			cwd,
-			handlers: {
-				onUpdate: (notification) => this.consumeUpdate(binding, notification),
-				onPermission: (request) => this.requestPermission(binding, request),
-				onElicitation: (request) => this.requestElicitation(binding, request),
-			},
+			handlers: sessionHandlers,
 		}, apiKey, nativeMode);
+		this.retainConnection(connection);
 		try {
-			const initialize = await connection.initialize(signal);
-			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			await authenticateForCredential(connection, initialize, apiKey, signal);
-			this.assertSessionEpoch(key, epoch, sessionEpoch);
+			let initialize: InitializeResponse;
+			let authPromise: Promise<void> | undefined;
+			if (borrowedHost) {
+				initialize = borrowedHost.initialize;
+				if (signal?.aborted) throw abortError();
+			} else {
+				initialize = await connection.initialize(signal);
+				this.assertSessionEpoch(key, epoch, sessionEpoch);
+				authPromise = authenticateForCredential(connection, initialize, apiKey, signal);
+				void authPromise.catch(() => undefined);
+			}
 			const advertisedMcpHttp = initialize.agentCapabilities?.mcpCapabilities?.http;
 			const mcpHttp = this.usesNativeCli ? nativeAgySupportsMcpHttp(advertisedMcpHttp) : advertisedMcpHttp === true;
-			const omittedTools = mcpHttp
-				? planToolProjection(tools)
-				: tools.filter((tool) => tool.name !== PERMISSION_TOOL_NAME && tool.name !== QUESTION_TOOL_NAME).map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
-			let mcpServer;
 			if (tools.length > 0 && mcpHttp) {
-				bridge = new PiMcpBridge({
-					tools,
-					onCall: (invocation) => this.requestPiTool(binding, invocation),
-					isBuiltinTool: (name) => piSessionId !== undefined && this.sessionBuiltinTools.get(piSessionId)?.(name) === true,
-				});
-				mcpServer = await bridge.start();
+				earlyBridgePromise = this.startBridge(tools, () => binding, piSessionId);
+				void earlyBridgePromise.catch(() => undefined);
+			}
+			if (authPromise) {
+				await authPromise;
+				this.assertSessionEpoch(key, epoch, sessionEpoch);
+			}
+			let omittedTools: ToolOmission[];
+			let mcpServer;
+			if (mcpHttp) {
+				if (earlyBridgePromise) {
+					const started = await earlyBridgePromise;
+					bridge = started.bridge;
+					mcpServer = started.mcpServer;
+					omittedTools = bridge.omissions;
+				} else {
+					omittedTools = planToolProjection(tools);
+				}
+			} else {
+				omittedTools = tools
+					.filter((tool) => tool.name !== PERMISSION_TOOL_NAME && tool.name !== QUESTION_TOOL_NAME)
+					.map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
 			}
 			const mcpServers = mcpServer ? [mcpServer] : [];
 			const saved = piSessionId && !this.discardedSessions.has(piSessionId) ? this.sessionStore?.get(piSessionId) : undefined;
@@ -1105,6 +1153,9 @@ export class AntigravityRuntime {
 				}
 			}
 			session ??= await connection.newSession(cwd, signal, mcpServers);
+			sessionIdForCleanup = session.sessionId;
+			if (borrowedHost) connection.setSessionHandlers(session.sessionId, sessionHandlers);
+			if (ephemeral) this.noteThrowawaySession(connection, session.sessionId);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const mode = nativeMode ?? this.permissionMode;
 			const acpPolicy = this.acpPermissionPolicy(mode);
@@ -1114,12 +1165,7 @@ export class AntigravityRuntime {
 				const applying = mode === acpPolicy ? "" : ` while applying '${mode}'`;
 				throw new AntigravityAcpError("protocol", `Antigravity ${restored ? "restored" : "new"} session${applying} ${unsupportedPermissionMode(session, acpPolicy)}`);
 			}
-			if (sessionModes(session)?.currentModeId !== modeId) await connection.setMode(session.sessionId, modeId, signal);
-			if (!confirmsPermissionMode(connection.getSessionState(session.sessionId), acpPolicy, modeId)) {
-				throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested permission mode");
-			}
-			const currentModel = sessionModels(session)?.currentModelId;
-			if (currentModel !== acpModelId) await connection.setModel(session.sessionId, acpModelId, signal);
+			await this.configureSessionModeAndModel(connection, session, acpPolicy, modeId, acpModelId, signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			if (mode !== this.permissionMode) throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			const createdBinding: Binding = {
@@ -1135,10 +1181,10 @@ export class AntigravityRuntime {
 				needsReconstruction: false,
 				modelId: acpModelId,
 				messageCount: restored && saved ? saved.messageCount : 0,
-				historyFingerprint: restored && saved ? saved.historyFingerprint : messagesFingerprint([]),
+				historyFingerprint: restored && saved ? saved.historyFingerprint : EMPTY_MESSAGES_FINGERPRINT,
 				expectedAssistantFingerprint: restored ? saved?.expectedAssistantFingerprint : undefined,
 				pendingContextCount: 0,
-				pendingContextFingerprint: messagesFingerprint([]),
+				pendingContextFingerprint: EMPTY_MESSAGES_FINGERPRINT,
 				writer,
 				permission: undefined,
 				pendingTools: new Map(),
@@ -1147,7 +1193,7 @@ export class AntigravityRuntime {
 				toolBatchTimer: undefined,
 				bridge,
 				mcpHttp,
-				toolFingerprint: piToolFingerprint(tools),
+				toolFingerprint: bridge ? bridge.fingerprint : piToolFingerprint(tools),
 				omittedTools,
 				turnCompletion: undefined,
 				abortRequested: false,
@@ -1165,16 +1211,196 @@ export class AntigravityRuntime {
 				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
 				this.resolvedBindings.delete(createdBinding);
 				this.syncIdleCleanupTimer();
-				void bridge?.close().catch(() => undefined);
+				void createdBinding.bridge?.close().catch(() => undefined);
 				if (this.bindings.get(key) === entryPromise) this.bindings.delete(key);
 			}).catch(() => undefined);
 			return createdBinding;
 		} catch (error) {
-			await Promise.allSettled([connection.close(), bridge?.close() ?? Promise.resolve()]);
+			if (sessionIdForCleanup) connection.dropSessionState(sessionIdForCleanup);
+			const bridgeClose = bridge
+				? bridge.close()
+				: earlyBridgePromise
+					? earlyBridgePromise.then((started) => started.bridge.close(), () => undefined)
+					: Promise.resolve();
+			await Promise.allSettled([this.releaseConnection(connection), bridgeClose]);
 			throw error;
 		}
 	}
 
+	private async startBridge(
+		tools: NonNullable<Context["tools"]>,
+		getBinding: () => Binding | undefined,
+		piSessionId: string | undefined,
+	): Promise<{ bridge: PiMcpBridge; mcpServer: Awaited<ReturnType<PiMcpBridge["start"]>> }> {
+		const bridge = new PiMcpBridge({
+			tools,
+			onCall: (invocation) => this.requestPiTool(getBinding(), invocation),
+			isBuiltinTool: (name) => piSessionId !== undefined && this.sessionBuiltinTools.get(piSessionId)?.(name) === true,
+		});
+		const mcpServer = await bridge.start();
+		return { bridge, mcpServer };
+	}
+
+	private async configureSessionModeAndModel(
+		connection: AntigravityAcpConnection,
+		session: AcpNewSessionResponse,
+		acpPolicy: PermissionMode,
+		modeId: string,
+		acpModelId: string,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const modePromise = sessionModes(session)?.currentModeId !== modeId
+			? connection.setMode(session.sessionId, modeId, signal)
+			: undefined;
+		const modelPromise = sessionModels(session)?.currentModelId !== acpModelId
+			? connection.setModel(session.sessionId, acpModelId, signal)
+			: undefined;
+		if (modePromise && modelPromise) {
+			void modePromise.catch(() => undefined);
+			void modelPromise.catch(() => undefined);
+			await Promise.all([modePromise, modelPromise]);
+		} else if (modePromise || modelPromise) {
+			await (modePromise ?? modelPromise);
+		}
+		if (!confirmsPermissionMode(connection.getSessionState(session.sessionId), acpPolicy, modeId)) {
+			throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested permission mode");
+		}
+	}
+
+	private canRebuildInPlace(binding: Binding, credentialId: string): boolean {
+		if (isConnectionDead(binding.connection)) return false;
+		if (binding.turnCompletion !== undefined || binding.permission !== undefined || binding.pendingTools.size > 0 || binding.steering) {
+			return false;
+		}
+		if (binding.credentialId !== credentialId) return false;
+		const desiredCwd = (binding.piSessionId ? this.sessionCwds.get(binding.piSessionId) : undefined) ?? process.cwd();
+		if (binding.cwd !== desiredCwd) return false;
+		if (this.usesNativeCli && nativeAgyPermissionPolicy(binding.mode).skipPermissions !== nativeAgyPermissionPolicy(this.permissionMode).skipPermissions) {
+			return false;
+		}
+		return true;
+	}
+
+	private async rebuildBindingSession(
+		binding: Binding,
+		key: string,
+		epoch: number,
+		sessionEpoch: number,
+		acpModelId: string,
+		tools: NonNullable<Context["tools"]>,
+		toolFingerprint: string,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const previousSessionId = binding.session.sessionId;
+		this.updateSavedRecord(binding, "invalidate");
+		let nextBridge = binding.bridge;
+		let createdNewBridge = false;
+		let nextOmittedTools = binding.omittedTools;
+		let nextSessionId: string | undefined;
+		try {
+			let mcpServer;
+			if (binding.toolFingerprint !== toolFingerprint) {
+				const oldBridge = binding.bridge;
+				binding.bridge = undefined;
+				await oldBridge?.close();
+				if (binding.mcpHttp) {
+					if (tools.length > 0) {
+						const started = await this.startBridge(tools, () => binding, binding.piSessionId);
+						nextBridge = started.bridge;
+						createdNewBridge = true;
+						mcpServer = started.mcpServer;
+						nextOmittedTools = nextBridge.omissions;
+					} else {
+						nextBridge = undefined;
+						nextOmittedTools = [];
+					}
+				} else {
+					nextBridge = undefined;
+					nextOmittedTools = tools
+						.filter((tool) => tool.name !== PERMISSION_TOOL_NAME && tool.name !== QUESTION_TOOL_NAME)
+						.map((tool) => ({ name: tool.name, reason: "Agent did not advertise MCP over HTTP" }));
+				}
+			} else if (nextBridge && !nextBridge.empty) {
+				mcpServer = await nextBridge.start();
+			}
+			const mcpServers = mcpServer ? [mcpServer] : [];
+			const nextSession = await binding.connection.newSession(binding.cwd, signal, mcpServers);
+			nextSessionId = nextSession.sessionId;
+			this.assertSessionEpoch(key, epoch, sessionEpoch);
+			const mode = this.permissionMode;
+			const acpPolicy = this.acpPermissionPolicy(mode);
+			const modeId = permissionModeId(nextSession, acpPolicy);
+			if (modeId === undefined) {
+				const applying = mode === acpPolicy ? "" : ` while applying '${mode}'`;
+				throw new AntigravityAcpError("protocol", `Antigravity new session${applying} ${unsupportedPermissionMode(nextSession, acpPolicy)}`);
+			}
+			await this.configureSessionModeAndModel(binding.connection, nextSession, acpPolicy, modeId, acpModelId, signal);
+			this.assertSessionEpoch(key, epoch, sessionEpoch);
+			if (mode !== this.permissionMode) {
+				throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
+			}
+			if (previousSessionId !== nextSession.sessionId) {
+				binding.connection.dropSessionState(previousSessionId);
+			}
+			binding.session = nextSession;
+			binding.mode = mode;
+			binding.modeId = modeId;
+			binding.modelId = acpModelId;
+			binding.bridge = nextBridge;
+			binding.toolFingerprint = toolFingerprint;
+			binding.omittedTools = nextOmittedTools;
+			binding.instructionsFingerprint = undefined;
+			binding.needsReconstruction = false;
+			binding.messageCount = 0;
+			binding.historyFingerprint = EMPTY_MESSAGES_FINGERPRINT;
+			binding.expectedAssistantFingerprint = undefined;
+			binding.pendingContextCount = 0;
+			binding.pendingContextFingerprint = EMPTY_MESSAGES_FINGERPRINT;
+			binding.restored = false;
+		} catch (error) {
+			if (nextSessionId && nextSessionId !== previousSessionId) {
+				binding.connection.dropSessionState(nextSessionId);
+			}
+			if (createdNewBridge && nextBridge) {
+				await nextBridge.close().catch(() => undefined);
+			}
+			await this.dropBinding(key, binding, "invalidate");
+			throw error;
+		}
+	}
+
+	private findBorrowableHost(
+		credentialId: string,
+		cwd: string,
+		nativeMode: PermissionMode | undefined,
+	): Binding | undefined {
+		let fallback: Binding | undefined;
+		for (const candidate of this.resolvedBindings) {
+			if (!candidate.piSessionId) continue;
+			if (candidate.credentialId !== credentialId) continue;
+			if (isConnectionDead(candidate.connection)) continue;
+			if (!this.isBindingIdle(candidate)) continue;
+			if (
+				nativeMode !== undefined &&
+				nativeAgyPermissionPolicy(candidate.mode).skipPermissions !== nativeAgyPermissionPolicy(nativeMode).skipPermissions
+			) {
+				continue;
+			}
+			if (candidate.cwd === cwd) return candidate;
+			fallback ??= candidate;
+		}
+		return fallback;
+	}
+
+	private updateSavedRecord(binding: Binding, savedAction: "keep" | "invalidate" | "remove"): void {
+		if (savedAction === "keep" || !binding.piSessionId) return;
+		try {
+			if (savedAction === "remove") this.sessionStore?.remove(binding.piSessionId, binding.session.sessionId);
+			else this.sessionStore?.markInFlight(binding.piSessionId, binding.session.sessionId);
+		} catch {
+			this.discardedSessions.add(binding.piSessionId);
+		}
+	}
 	private persistBinding(binding: Binding): void {
 		if (!binding.piSessionId) return;
 		if (binding.needsReconstruction) return;
@@ -1220,7 +1446,7 @@ export class AntigravityRuntime {
 				const batchTimer = setTimeout(() => {
 					if (binding.toolBatchTimer === batchTimer) binding.toolBatchTimer = undefined;
 					batchWriter.done("toolUse");
-				}, TOOL_BATCH_MS);
+				}, this.toolBatchMs);
 				binding.toolBatchTimer = batchTimer;
 				binding.toolBatchTimer.unref();
 			} catch {
@@ -1326,15 +1552,41 @@ export class AntigravityRuntime {
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
 		// The process exit handler may already have evicted the binding, so match the record by its ACP session,
 		// which also spares a newer binding's record.
-		if (savedAction !== "keep" && binding.piSessionId) {
-			try {
-				if (savedAction === "remove") this.sessionStore?.remove(binding.piSessionId, binding.session.sessionId);
-				else this.sessionStore?.markInFlight(binding.piSessionId, binding.session.sessionId);
-			} catch {
-				this.discardedSessions.add(binding.piSessionId);
-			}
+		this.updateSavedRecord(binding, savedAction);
+		binding.connection.dropSessionState(binding.session.sessionId);
+		await Promise.allSettled([this.releaseConnection(binding.connection), binding.bridge?.close() ?? Promise.resolve()]);
+	}
+
+	private retainConnection(connection: AntigravityAcpConnection): void {
+		this.connectionRefs.set(connection, (this.connectionRefs.get(connection) ?? 0) + 1);
+	}
+
+	private async releaseConnection(connection: AntigravityAcpConnection): Promise<void> {
+		const next = (this.connectionRefs.get(connection) ?? 1) - 1;
+		if (next > 0 && !isConnectionDead(connection)) {
+			this.connectionRefs.set(connection, next);
+			return;
 		}
-		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
+		this.connectionRefs.delete(connection);
+		await connection.close();
+	}
+
+	private noteThrowawaySession(connection: AntigravityAcpConnection, sessionId: string): void {
+		if (this.usesNativeCli) return;
+		let set = this.deferredThrowawaySessions.get(connection);
+		if (!set) {
+			set = new Set<string>();
+			this.deferredThrowawaySessions.set(connection, set);
+			const tracked = set;
+			void connection.process.exited.then(() => {
+				this.deferredThrowawaySessions.delete(connection);
+				if (!connection.process.alive) {
+					const dir = providerAcpDirectory();
+					for (const id of tracked) removeConversation(id, dir);
+				}
+			}).catch(() => undefined);
+		}
+		set.add(sessionId);
 	}
 
 	private touchBinding(binding: Binding): void {
@@ -1348,7 +1600,8 @@ export class AntigravityRuntime {
 			binding.permission === undefined &&
 			binding.pendingTools.size === 0 &&
 			!this.queues.has(binding.key) &&
-			(this.busyKeys.get(binding.key) ?? 0) === 0
+			(this.busyKeys.get(binding.key) ?? 0) === 0 &&
+			(this.connectionRefs.get(binding.connection) ?? 1) <= 1
 		);
 	}
 
@@ -1567,12 +1820,23 @@ function parkedContextStart(binding: Binding, messages: Context["messages"]): { 
 	return undefined;
 }
 
+function hashFingerprints(fingerprints: readonly string[], limit = fingerprints.length): string {
+	if (limit <= 0) return EMPTY_MESSAGES_FINGERPRINT;
+	const slice = limit === fingerprints.length ? fingerprints : fingerprints.slice(0, limit);
+	return createHash("sha256").update(slice.join("\n")).digest("hex");
+}
+
 function messagesFingerprint(messages: Context["messages"]): string {
-	const fingerprints = messages.map(messageFingerprint);
-	return createHash("sha256").update(fingerprints.join("\n")).digest("hex");
+	if (messages.length === 0) return EMPTY_MESSAGES_FINGERPRINT;
+	return hashFingerprints(messages.map(messageFingerprint));
 }
 
 function messageFingerprint(message: Context["messages"][number]): string {
+	const cacheable = !(message.role === "assistant" && message.stopReason === "pending");
+	if (cacheable) {
+		const cached = settledMessageFingerprints.get(message);
+		if (cached !== undefined) return cached;
+	}
 	let value: unknown;
 	if (message.role === "user") {
 		value = { role: message.role, content: message.content };
@@ -1600,7 +1864,9 @@ function messageFingerprint(message: Context["messages"][number]): string {
 			isError: message.isError,
 		};
 	}
-	return createHash("sha256").update(canonicalJson(value)).digest("hex");
+	const digest = createHash("sha256").update(canonicalJson(value)).digest("hex");
+	if (cacheable) settledMessageFingerprints.set(message, digest);
+	return digest;
 }
 
 function findToolResult(

@@ -67,6 +67,7 @@ export class AntigravityAcpConnection {
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
+	private readonly sessionHandlers = new Map<string, AntigravityConnectionHandlers>();
 	private handlers: AntigravityConnectionHandlers;
 	private closePromise?: Promise<void>;
 
@@ -131,8 +132,9 @@ export class AntigravityAcpConnection {
 			.onRequest(methods.client.session.requestPermission, async ({ params: request }) => {
 				this.exhaustion.get(request.sessionId)?.noteProgress();
 				const release = this.watchdogs.get(request.sessionId)?.beginPermission();
+				const handlers = this.sessionHandlers.get(request.sessionId) ?? this.handlers;
 				try {
-					return (await this.handlers.onPermission?.(request)) ?? { outcome: { outcome: "cancelled" } };
+					return (await handlers.onPermission?.(request)) ?? { outcome: { outcome: "cancelled" } };
 				} finally {
 					release?.();
 				}
@@ -141,8 +143,9 @@ export class AntigravityAcpConnection {
 				const sessionId = "sessionId" in request && typeof request.sessionId === "string" ? request.sessionId : undefined;
 				if (sessionId) this.exhaustion.get(sessionId)?.noteProgress();
 				const release = sessionId ? this.watchdogs.get(sessionId)?.hold() : undefined;
+				const handlers = (sessionId ? this.sessionHandlers.get(sessionId) : undefined) ?? this.handlers;
 				try {
-					return (await this.handlers.onElicitation?.(request)) ?? { action: "cancel" };
+					return (await handlers.onElicitation?.(request)) ?? { action: "cancel" };
 				} finally {
 					release?.();
 				}
@@ -164,7 +167,8 @@ export class AntigravityAcpConnection {
 						) } : {}),
 					});
 				}
-				await this.handlers.onUpdate?.(notification);
+				const handlers = this.sessionHandlers.get(notification.sessionId) ?? this.handlers;
+				await handlers.onUpdate?.(notification);
 			})
 			.connect(stream);
 		this.initialized = this.withDeadline(
@@ -193,6 +197,16 @@ export class AntigravityAcpConnection {
 
 	setHandlers(handlers: AntigravityConnectionHandlers): void {
 		this.handlers = handlers;
+	}
+
+	setSessionHandlers(sessionId: string, handlers: AntigravityConnectionHandlers | undefined): void {
+		if (handlers) this.sessionHandlers.set(sessionId, handlers);
+		else this.sessionHandlers.delete(sessionId);
+	}
+
+	dropSessionState(sessionId: string): void {
+		this.sessionHandlers.delete(sessionId);
+		this.sessions.delete(sessionId);
 	}
 
 	async initialize(signal?: AbortSignal): Promise<InitializeResponse> {
@@ -289,7 +303,8 @@ export class AntigravityAcpConnection {
 			if (baseConfirmed) {
 				// Changing the base may replace the effort selector. Require a fresh
 				// confirmation; never report a partially applied selection as success.
-				if (!await this.applySelector(sessionId, "thought_level", split.effort, signal)) {
+				if (findSessionSelector(this.getSessionState(sessionId), "thought_level")?.currentValue !== split.effort &&
+					!await this.applySelector(sessionId, "thought_level", split.effort, signal)) {
 					throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested thought_level selection");
 				}
 				if (findSessionSelector(this.getSessionState(sessionId), "model")?.currentValue !== split.base) {
